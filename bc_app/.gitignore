@@ -2,3 +2,5 @@ models/
 __pycache__/
 *.py[cod]
 .streamlit/secrets.toml
+dataset/*
+!dataset/ucth_breast_cancer_dataset.csv

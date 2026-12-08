@@ -19,10 +19,7 @@ from sklearn.svm import SVC, LinearSVC
 
 MODEL_DIR = Path(__file__).parent / "models"
 
-UCTH_DATA_URL = (
-    "https://data.mendeley.com/public-files/datasets/63fpbc9cm4/files/"
-    "a4c7f3cb-2940-49ea-bb10-cb67f1dfdf1f/file_downloaded"
-)
+UCTH_CSV = Path(__file__).parent / "dataset" / "ucth_breast_cancer_dataset.csv"
 UCTH_NUMERIC_FEATURES = ["Age", "Tumor Size (cm)", "Inv-Nodes"]
 UCTH_CATEGORICAL_FEATURES = [
     "Menopause", "Breast", "Metastasis", "Breast Quadrant", "History"
@@ -309,7 +306,11 @@ def main():
                 MODEL_DIR / "coimbra.joblib")
     print("Saved Coimbra model")
 
-    ucth_data = pd.read_csv(UCTH_DATA_URL, na_values=["#"])
+    if not UCTH_CSV.exists():
+        raise FileNotFoundError(
+            f"UCTH CSV not found at {UCTH_CSV}. Restore the bundled dataset file."
+        )
+    ucth_data = pd.read_csv(UCTH_CSV, na_values=["#"])
     ucth_bundle = run_ucth_experiment(ucth_data)
     ucth_bundle["source"] = (
         "Eteng et al. (2023), UCTH Breast Cancer Dataset, Mendeley Data v2, "

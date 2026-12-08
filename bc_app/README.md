@@ -17,7 +17,7 @@ python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-On first launch, the app downloads the two UCI datasets and the public UCTH CSV, runs the model comparisons, and saves the fitted bundles in `models/`. Training all three experiments can take a few minutes. The raw UCTH CSV is fetched from its Mendeley Data record and is not stored in this repository.
+On first launch, the app downloads the two UCI datasets, reads the bundled UCTH CSV from `dataset/ucth_breast_cancer_dataset.csv`, runs the model comparisons, and saves the fitted bundles in `models/`. Training all three experiments can take a few minutes. The UCTH CSV is included under the dataset's CC BY 4.0 license with attribution below.
 
 ## UCTH source and method
 

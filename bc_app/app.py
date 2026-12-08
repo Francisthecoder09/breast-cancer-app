@@ -121,12 +121,21 @@ def load(name):
 required_models = ["wisconsin.joblib", "coimbra.joblib", "ucth.joblib"]
 if any(not (MODEL_DIR / name).exists() for name in required_models):
     with st.spinner("First run: retrieving datasets and training the model comparisons..."):
-        import train_models
-        train_models.main()
-    st.cache_resource.clear()
+        try:
+            import train_models
+            train_models.main()
+            st.cache_resource.clear()
+        except Exception as exc:
+            st.error("The app could not prepare its model files.")
+            st.caption("Confirm the installed packages and that the included UCTH CSV is present in bc_app/dataset/.")
+            st.exception(exc)
+            st.stop()
 
 WIS, COI, UCTH = load("wisconsin"), load("coimbra"), load("ucth")
 BUNDLES = {"wis": WIS, "coi": COI, "ucth": UCTH}
+if any(bundle is None for bundle in BUNDLES.values()):
+    st.error("One or more trained model files are missing or could not be loaded.")
+    st.stop()
 
 
 # ---------- helpers ----------
