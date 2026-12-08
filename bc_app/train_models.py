@@ -4,16 +4,46 @@ Run once:  python train_models.py
 from pathlib import Path
 
 import joblib
+import numpy as np
 import pandas as pd
+from sklearn.compose import ColumnTransformer
 from sklearn.feature_selection import RFE, SelectKBest, f_classif
+from sklearn.impute import SimpleImputer
 from sklearn.metrics import (accuracy_score, f1_score, precision_score,
-                             recall_score, roc_auc_score)
+                             recall_score, roc_auc_score,
+                             balanced_accuracy_score, average_precision_score)
 from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.svm import SVC, LinearSVC
 
 MODEL_DIR = Path(__file__).parent / "models"
+
+UCTH_DATA_URL = (
+    "https://data.mendeley.com/public-files/datasets/63fpbc9cm4/files/"
+    "a4c7f3cb-2940-49ea-bb10-cb67f1dfdf1f/file_downloaded"
+)
+UCTH_NUMERIC_FEATURES = ["Age", "Tumor Size (cm)", "Inv-Nodes"]
+UCTH_CATEGORICAL_FEATURES = [
+    "Menopause", "Breast", "Metastasis", "Breast Quadrant", "History"
+]
+UCTH_FEATURES = UCTH_NUMERIC_FEATURES + UCTH_CATEGORICAL_FEATURES
+
+
+def clean_ucth_features(frame):
+    """Clean the UCTH predictors while keeping missing values for imputation."""
+    cleaned = frame.copy()
+    for feature in UCTH_NUMERIC_FEATURES:
+        cleaned[feature] = pd.to_numeric(
+            cleaned[feature].replace("#", np.nan), errors="coerce"
+        )
+    for feature in UCTH_CATEGORICAL_FEATURES:
+        values = cleaned[feature].astype("string").str.strip()
+        values = values.str.replace(r"\.0$", "", regex=True)
+        cleaned[feature] = values.astype(object).where(
+            values.notna() & values.ne("#"), np.nan
+        )
+    return cleaned[UCTH_FEATURES]
 
 
 def run_experiment(X, y, scoring, k_values, labels):
@@ -91,6 +121,176 @@ def run_experiment(X, y, scoring, k_values, labels):
     }
 
 
+def run_ucth_experiment(raw_data):
+    """Train the mixed-type UCTH experiment using the notebook's workflow."""
+    data = raw_data.copy()
+    target = data["Diagnosis Result"].astype("string").str.strip().str.title()
+    y = target.map({"Benign": 0, "Malignant": 1})
+    if y.isna().any():
+        unexpected = target[y.isna()].dropna().unique().tolist()
+        raise ValueError(f"Unexpected UCTH diagnosis labels: {unexpected}")
+    y = y.astype("int64")
+
+    X = clean_ucth_features(data)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.20, random_state=42, stratify=y
+    )
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+
+    try:
+        one_hot = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+    except TypeError:  # scikit-learn before sparse_output was introduced
+        one_hot = OneHotEncoder(handle_unknown="ignore", sparse=False)
+
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ("numeric", Pipeline([
+                ("imputer", SimpleImputer(strategy="median")),
+                ("scaler", StandardScaler()),
+            ]), UCTH_NUMERIC_FEATURES),
+            ("categorical", Pipeline([
+                ("imputer", SimpleImputer(strategy="most_frequent")),
+                ("onehot", one_hot),
+            ]), UCTH_CATEGORICAL_FEATURES),
+        ],
+        remainder="drop",
+        verbose_feature_names_out=False,
+    )
+
+    encoded_count = len(preprocessor.fit(X_train).get_feature_names_out())
+    k_values = [k for k in [5, 8, 10] if k <= encoded_count]
+    selector_options = [
+        ("No selection", "passthrough"),
+        ("SelectKBest", SelectKBest(score_func=f_classif)),
+        ("RFE", RFE(LinearSVC(dual=False, max_iter=20000, random_state=42))),
+    ]
+
+    rows, searches = [], []
+    for method, selector in selector_options:
+        for kernel in ["linear", "rbf"]:
+            pipeline = Pipeline([
+                ("preprocessor", preprocessor),
+                ("selector", selector),
+                ("svm", SVC(kernel=kernel)),
+            ])
+            parameter_grid = {
+                "svm__C": [0.1, 1, 10],
+                "svm__class_weight": [None, "balanced"],
+            }
+            if kernel == "rbf":
+                parameter_grid["svm__gamma"] = ["scale", "auto"]
+            if method == "SelectKBest":
+                parameter_grid["selector__k"] = k_values
+            elif method == "RFE":
+                parameter_grid["selector__n_features_to_select"] = k_values
+
+            search = GridSearchCV(
+                pipeline,
+                parameter_grid,
+                scoring="recall",
+                cv=cv,
+                n_jobs=1,
+                refit=True,
+            )
+            search.fit(X_train, y_train)
+            best = search.best_estimator_
+            prediction = best.predict(X_test)
+            encoded_names = best.named_steps["preprocessor"].get_feature_names_out()
+            fitted_selector = best.named_steps["selector"]
+            features_kept = (
+                len(encoded_names)
+                if isinstance(fitted_selector, str)
+                else int(fitted_selector.get_support().sum())
+            )
+            rows.append({
+                "Feature method": method,
+                "SVM kernel": kernel,
+                "Encoded features kept": features_kept,
+                "CV malignant recall": search.best_score_,
+                "Test accuracy": accuracy_score(y_test, prediction),
+                "Test malignant recall": recall_score(y_test, prediction, pos_label=1),
+                "Test malignant precision": precision_score(
+                    y_test, prediction, pos_label=1, zero_division=0
+                ),
+                "Test false negatives": int(
+                    ((y_test.to_numpy() == 1) & (prediction == 0)).sum()
+                ),
+            })
+            searches.append(search)
+
+    comparison = pd.DataFrame(rows)
+    best_idx = int(comparison["CV malignant recall"].to_numpy().argmax())
+    model = searches[best_idx].best_estimator_
+    prediction = model.predict(X_test)
+    scores = model.decision_function(X_test)
+    encoded_names = model.named_steps["preprocessor"].get_feature_names_out()
+    fitted_selector = model.named_steps["selector"]
+    kept_features = (
+        list(encoded_names)
+        if isinstance(fitted_selector, str)
+        else list(encoded_names[fitted_selector.get_support()])
+    )
+
+    stats = X_train[UCTH_NUMERIC_FEATURES].agg(["min", "max", "median"]).T
+    categories = {
+        feature: sorted(X_train[feature].dropna().astype(str).unique().tolist())
+        for feature in UCTH_CATEGORICAL_FEATURES
+    }
+    categorical_defaults = {}
+    for feature in UCTH_CATEGORICAL_FEATURES:
+        modes = X_train[feature].dropna().mode()
+        categorical_defaults[feature] = modes.iloc[0] if len(modes) else None
+
+    # Use training-set summaries for demo profiles, not exact held-out records.
+    examples = {}
+    for label, name in [(0, "Benign"), (1, "Malignant")]:
+        group = X_train.loc[y_train == label]
+        example = group[UCTH_NUMERIC_FEATURES].median().to_dict()
+        for feature in UCTH_CATEGORICAL_FEATURES:
+            modes = group[feature].dropna().mode()
+            example[feature] = modes.iloc[0] if len(modes) else None
+        examples[name] = example
+
+    false_negatives = int(((y_test.to_numpy() == 1) & (prediction == 0)).sum())
+    return {
+        "model": model,
+        "features": UCTH_FEATURES.copy(),
+        "numeric_features": UCTH_NUMERIC_FEATURES.copy(),
+        "categorical_features": UCTH_CATEGORICAL_FEATURES.copy(),
+        "categories": categories,
+        "categorical_defaults": categorical_defaults,
+        "kept_features": kept_features,
+        "labels": ("Benign", "Malignant"),
+        "scoring": "malignant recall",
+        "best_config": (
+            f"{comparison.loc[best_idx, 'Feature method']} + "
+            f"{comparison.loc[best_idx, 'SVM kernel']} SVM"
+        ),
+        "best_params": searches[best_idx].best_params_,
+        "comparison": comparison,
+        "stats": stats,
+        "y_test": y_test.to_numpy(),
+        "y_pred": prediction,
+        "scores": scores,
+        "metrics": {
+            "Accuracy": accuracy_score(y_test, prediction),
+            "Balanced accuracy": balanced_accuracy_score(y_test, prediction),
+            "Malignant precision": precision_score(
+                y_test, prediction, pos_label=1, zero_division=0
+            ),
+            "Malignant recall": recall_score(y_test, prediction, pos_label=1),
+            "Malignant F1": f1_score(y_test, prediction, pos_label=1),
+            "ROC AUC": roc_auc_score(y_test, scores),
+            "Average precision": average_precision_score(y_test, scores),
+            "False negatives": false_negatives,
+        },
+        "examples": examples,
+        "class_counts": target.value_counts().to_dict(),
+        "train_size": len(X_train),
+        "test_size": len(X_test),
+    }
+
+
 def main():
     from ucimlrepo import fetch_ucirepo
     MODEL_DIR.mkdir(exist_ok=True)
@@ -108,6 +308,15 @@ def main():
     joblib.dump(run_experiment(X, y, "balanced_accuracy", [3, 5, 7], ("Healthy control", "Patient")),
                 MODEL_DIR / "coimbra.joblib")
     print("Saved Coimbra model")
+
+    ucth_data = pd.read_csv(UCTH_DATA_URL, na_values=["#"])
+    ucth_bundle = run_ucth_experiment(ucth_data)
+    ucth_bundle["source"] = (
+        "Eteng et al. (2023), UCTH Breast Cancer Dataset, Mendeley Data v2, "
+        "https://doi.org/10.17632/63fpbc9cm4.2 (CC BY 4.0)"
+    )
+    joblib.dump(ucth_bundle, MODEL_DIR / "ucth.joblib")
+    print("Saved UCTH Calabar model")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 from sklearn.metrics import ConfusionMatrixDisplay, PrecisionRecallDisplay, RocCurveDisplay
+from train_models import clean_ucth_features
 
 MODEL_DIR = Path(__file__).parent / "models"
 st.set_page_config(page_title="Breast Cancer SVM Explorer", layout="wide")
@@ -107,7 +108,7 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
 """, unsafe_allow_html=True)
 
 NAV = ["Home", "Prediction", "Results", "Methodology", "Datasets"]
-DATASETS = {"Wisconsin Diagnostic": "wis", "Coimbra": "coi"}
+DATASETS = {"Wisconsin Diagnostic": "wis", "Coimbra": "coi", "UCTH Calabar": "ucth"}
 
 
 # ---------- model loading ----------
@@ -117,14 +118,15 @@ def load(name):
     return joblib.load(path) if path.exists() else None
 
 
-if not (MODEL_DIR / "wisconsin.joblib").exists() or not (MODEL_DIR / "coimbra.joblib").exists():
-    with st.spinner("First run: downloading data and training models (about a minute)..."):
+required_models = ["wisconsin.joblib", "coimbra.joblib", "ucth.joblib"]
+if any(not (MODEL_DIR / name).exists() for name in required_models):
+    with st.spinner("First run: retrieving datasets and training the model comparisons..."):
         import train_models
         train_models.main()
     st.cache_resource.clear()
 
-WIS, COI = load("wisconsin"), load("coimbra")
-BUNDLES = {"wis": WIS, "coi": COI}
+WIS, COI, UCTH = load("wisconsin"), load("coimbra"), load("ucth")
+BUNDLES = {"wis": WIS, "coi": COI, "ucth": UCTH}
 
 
 # ---------- helpers ----------
@@ -141,7 +143,10 @@ def stat(value, label):
 
 
 def predict_df(b, df):
-    scores = b["model"].decision_function(df[b["features"]])
+    inputs = df[b["features"]]
+    if b.get("categorical_features"):
+        inputs = clean_ucth_features(inputs)
+    scores = b["model"].decision_function(inputs)
     neg, pos = b["labels"]
     out = df.copy()
     out["Prediction"] = np.where(scores > 0, pos, neg)
@@ -169,7 +174,12 @@ def result_card(b, score):
 def report_html(title, b, values, score):
     neg, pos = b["labels"]
     label = pos if score > 0 else neg
-    rows = "".join(f"<tr><td>{k}</td><td>{v:.5g}</td></tr>" for k, v in values.items())
+    rows = "".join(
+        f"<tr><td>{k}</td><td>{v:.5g}</td></tr>"
+        if isinstance(v, (int, float, np.integer, np.floating))
+        else f"<tr><td>{k}</td><td>{v if v is not None else 'Not specified'}</td></tr>"
+        for k, v in values.items()
+    )
     return f"""<html><head><meta charset="utf-8"><title>{title}</title>
 <style>body{{font-family:Arial;max-width:720px;margin:2rem auto}}
 table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #ccc;padding:6px;text-align:left}}
@@ -192,6 +202,32 @@ def feature_inputs(b, key):
             kw["value"] = float(stats.loc[f, "median"])
         values[f] = col.number_input(label, format="%.5f", **kw)
 
+    if b.get("categorical_features"):
+        numeric_features = set(b["numeric_features"])
+        categorical_features = set(b["categorical_features"])
+        cols = st.columns(3)
+        for i, feature in enumerate(feats):
+            col = cols[i % 3]
+            widget_key = f"{key}_{feature}"
+            if feature in numeric_features:
+                default = float(stats.loc[feature, "median"])
+                step = 0.5 if feature == "Tumor Size (cm)" else 1.0
+                if widget_key not in st.session_state:
+                    st.session_state[widget_key] = default
+                values[feature] = col.number_input(
+                    feature, min_value=float(stats.loc[feature, "min"]),
+                    max_value=float(stats.loc[feature, "max"]),
+                    step=step, key=widget_key,
+                )
+            elif feature in categorical_features:
+                options = ["Not specified"] + b["categories"][feature]
+                default = b["categorical_defaults"].get(feature)
+                if widget_key not in st.session_state:
+                    st.session_state[widget_key] = default if default in options else "Not specified"
+                selected = col.selectbox(feature, options, key=widget_key)
+                values[feature] = None if selected == "Not specified" else selected
+        return values
+
     if all(re.fullmatch(r"[a-z_]+[123]", f) for f in feats):
         names = {"1": "Mean values", "2": "Standard error", "3": "Worst values"}
         for tab, suffix in zip(st.tabs(list(names.values())), names):
@@ -208,9 +244,14 @@ def feature_inputs(b, key):
 
 def results_view(b):
     m = b["metrics"]
-    cols = st.columns(len(m))
-    for c, (k, v) in zip(cols, m.items()):
-        c.markdown(stat(f"{v:.3f}", k), unsafe_allow_html=True)
+    metrics = list(m.items())
+    metrics_per_row = 4 if len(metrics) > 5 else len(metrics)
+    for start in range(0, len(metrics), metrics_per_row):
+        group = metrics[start:start + metrics_per_row]
+        cols = st.columns(len(group))
+        for c, (k, v) in zip(cols, group):
+            display_value = f"{int(v)}" if k == "False negatives" else f"{v:.3f}"
+            c.markdown(stat(display_value, k), unsafe_allow_html=True)
     st.caption(f"Held-out test set of {len(b['y_test'])} cases. "
                f"Selected model: **{b['best_config']}** (chosen by cross-validated {b['scoring'].replace('_', ' ')}).")
 
@@ -281,7 +322,7 @@ if page == NAV[0]:
     <div class="hero">
       <div class="eyebrow">Student research project · Machine learning</div>
       <div class="hero-title">Explore breast cancer datasets with Support Vector Machines</div>
-      <p class="hero-sub">Review two separate classification experiments, compare feature-selection
+      <p class="hero-sub">Review three separate classification experiments, compare feature-selection
       methods, and explore the outputs of the selected models.</p>
     </div>""", unsafe_allow_html=True)
 
@@ -290,11 +331,12 @@ if page == NAV[0]:
     b2.button("See results", on_click=goto, args=(NAV[2],))
 
     st.write("")
-    s = st.columns(4)
+    s = st.columns(5)
     s[0].markdown(stat(f"{WIS['metrics']['Accuracy']:.1%}", "Wisconsin test accuracy"), unsafe_allow_html=True)
     s[1].markdown(stat(f"{WIS['metrics']['Recall']:.1%}", "Wisconsin malignant recall"), unsafe_allow_html=True)
     s[2].markdown(stat(f"{COI['metrics']['Accuracy']:.1%}", "Coimbra test accuracy"), unsafe_allow_html=True)
-    s[3].markdown(stat("12", "models trained and compared"), unsafe_allow_html=True)
+    s[3].markdown(stat(f"{UCTH['metrics']['Malignant recall']:.1%}", "UCTH malignant recall"), unsafe_allow_html=True)
+    s[4].markdown(stat("18", "models trained and compared"), unsafe_allow_html=True)
 
     st.subheader("What you can do")
     f = st.columns(3)
@@ -306,8 +348,8 @@ if page == NAV[0]:
                        "Compare no selection, SelectKBest, and RFE with linear and RBF kernels."), unsafe_allow_html=True)
     st.write("")
     f = st.columns(3)
-    f[0].markdown(card("Two independent datasets",
-                       "Wisconsin uses cell-nucleus measurements; Coimbra uses routine blood and body markers."), unsafe_allow_html=True)
+    f[0].markdown(card("Three separate datasets",
+                       "Wisconsin uses cell-nucleus measurements; Coimbra uses blood and body markers; UCTH uses clinical and demographic fields."), unsafe_allow_html=True)
     f[1].markdown(card("Leakage-aware workflow",
                        "Scaling and feature selection are fitted within the training pipeline during cross-validation."), unsafe_allow_html=True)
     f[2].markdown(card("Exportable outputs",
@@ -322,9 +364,12 @@ elif page == NAV[1]:
 
     if key == "wis":
         st.caption("Benign vs malignant, from 30 cell-nucleus measurements.")
-    else:
+    elif key == "coi":
         st.caption("Healthy control vs patient, from 9 routine blood and body measurements.")
         st.info("This dataset is small (116 rows) and the model misses a share of patients. Treat results with caution.")
+    else:
+        st.caption("Benign vs malignant in the UCTH Calabar dataset, using 3 numeric and 5 categorical predictors.")
+        st.info("This single-hospital dataset has 213 records. Some inputs, including metastasis and invasive-node information, may only be known after clinical assessment; this is not an early-screening or diagnostic tool.")
 
     mode = st.radio("Input method", ["Manual entry", "Upload CSV"], horizontal=True)
 
@@ -337,7 +382,18 @@ elif page == NAV[1]:
             st.session_state.update({f"{key}_{f}": v for f, v in b["examples"][pos].items()})
             st.session_state.pop(f"last_{key}", None)
         if c3.button("Reset"):
-            st.session_state.update({f"{key}_{f}": float(b["stats"].loc[f, "median"]) for f in b["features"]})
+            if b.get("categorical_features"):
+                defaults = {
+                    f"{key}_{f}": float(b["stats"].loc[f, "median"])
+                    for f in b["numeric_features"]
+                }
+                defaults.update({
+                    f"{key}_{f}": value if value is not None else "Not specified"
+                    for f, value in b["categorical_defaults"].items()
+                })
+                st.session_state.update(defaults)
+            else:
+                st.session_state.update({f"{key}_{f}": float(b["stats"].loc[f, "median"]) for f in b["features"]})
             st.session_state.pop(f"last_{key}", None)
 
         values = feature_inputs(b, key)
@@ -375,6 +431,8 @@ elif page == NAV[2]:
     choice = st.radio("Dataset", list(DATASETS), horizontal=True)
     if DATASETS[choice] == "coi":
         st.info("Only 24 test cases, so these numbers are noisy. Missing patients (false negatives) is the main weakness.")
+    elif DATASETS[choice] == "ucth":
+        st.info("This is a separate 213-record, single-hospital experiment. Its 43-case held-out test set is small, so results are preliminary and should not be combined with the other datasets.")
     results_view(BUNDLES[DATASETS[choice]])
 
 elif page == NAV[3]:
@@ -382,11 +440,11 @@ elif page == NAV[3]:
     st.write("The experiments use a similar workflow, but the datasets predict different outcomes. Their metrics should be interpreted separately.")
     steps = [
         ("1. Split", "80% training, 20% held-out test, stratified so both sets keep the class balance (random state 42)."),
-        ("2. Scale", "StandardScaler, fitted on training data only."),
+        ("2. Prepare inputs", "Scale numeric fields, impute missing values, and one-hot encode categories inside each training pipeline."),
         ("3. Select features", "Three options: none, SelectKBest (ANOVA F-test), or RFE with a linear SVM."),
         ("4. Train an SVM", "Linear and RBF kernels, tuned over C, class weights and gamma."),
         ("5. Cross-validate", "GridSearchCV with stratified 5-fold CV on the training set only. "
-                              "Wisconsin is scored on malignant recall; Coimbra on balanced accuracy."),
+                              "Wisconsin and UCTH are scored on malignant recall; Coimbra on balanced accuracy."),
         ("6. Test once", "The best of the six models is evaluated once on the untouched test set."),
     ]
     for t, d in steps:
@@ -398,17 +456,20 @@ elif page == NAV[3]:
                      "That is why Wisconsin model selection optimises malignant recall."), unsafe_allow_html=True)
     c2.markdown(card("Limitations",
                      "Small datasets, a single train/test split, and no external validation. "
-                     "The Coimbra model in particular should not be relied on."), unsafe_allow_html=True)
+                     "UCTH represents one hospital, and some of its predictors may be recorded after diagnosis."), unsafe_allow_html=True)
 
 elif page == NAV[4]:
     st.title("Datasets")
-    c1, c2 = st.columns(2)
+    c1, c2, c3 = st.columns(3)
     c1.markdown(card("Breast Cancer Wisconsin (Diagnostic)",
                      "569 observations, 30 numeric features computed from digitised images of fine-needle aspirates. "
                      "Target: benign or malignant. UCI repository, dataset ID 17."), unsafe_allow_html=True)
     c2.markdown(card("Breast Cancer Coimbra",
                      "116 observations, 9 routine blood and body measurements. "
                      "Target: healthy control or breast cancer patient. UCI repository, dataset ID 451."), unsafe_allow_html=True)
+    c3.markdown(card("UCTH Calabar",
+                     "213 records from one hospital with 3 numeric and 5 categorical predictors. "
+                     "Target: benign or malignant diagnosis. Mendeley Data v2."), unsafe_allow_html=True)
     st.write("")
     with st.expander("Wisconsin features"):
         st.write("Ten measurements of each cell nucleus: radius, texture, perimeter, area, smoothness, compactness, "
@@ -416,6 +477,10 @@ elif page == NAV[4]:
                  "standard error and a worst (largest) value, giving 30 features.")
     with st.expander("Coimbra features"):
         st.write("Age, BMI, glucose, insulin, HOMA, leptin, adiponectin, resistin and MCP-1.")
-    st.caption("The two experiments are run separately. Metrics are never combined across datasets.")
+    with st.expander("UCTH Calabar features and source"):
+        st.write("Age, tumor size, invasive nodes, menopause, affected breast, metastasis, breast quadrant, and history. The public dataset has missing values; the model imputes numeric and categorical fields separately.")
+        st.markdown("Source: Eteng et al. (2023), [UCTH Breast Cancer Dataset, Mendeley Data v2](https://doi.org/10.17632/63fpbc9cm4.2), CC BY 4.0.")
+        st.caption("This one-hospital dataset includes clinical variables such as metastasis and invasive nodes. It is not suitable as a stand-alone early-screening or diagnostic tool.")
+    st.caption("The three experiments are run separately. Metrics are never combined across datasets.")
 
 st.markdown('<div class="footer">Educational research demonstration · Not a medical device and not for clinical use</div>', unsafe_allow_html=True)
