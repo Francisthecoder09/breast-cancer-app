@@ -12,5 +12,5 @@ if not APP_FILE.exists():
 # Make the app's adjacent training module importable when Cloud runs this root file.
 sys.path.insert(0, str(APP_DIR))
 
-# Execute the maintained application, which includes the UCTH dataset integration.
+# Execute the maintained application, which includes the UCTH and Korle Bu integrations.
 runpy.run_path(str(APP_FILE), run_name="__main__")

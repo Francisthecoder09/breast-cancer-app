@@ -4,3 +4,4 @@ __pycache__/
 .streamlit/secrets.toml
 dataset/*
 !dataset/ucth_breast_cancer_dataset.csv
+!dataset/korle_bu_benign_conditions.sav
